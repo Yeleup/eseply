@@ -4,7 +4,6 @@ namespace App\Http\Middleware;
 
 use App\Kaspi\KaspiInput;
 use App\Kaspi\KaspiReceiptInput;
-use App\Kaspi\KaspiReceiptResponse;
 use App\Kaspi\KaspiResponse;
 use App\Kaspi\KaspiSender;
 use Closure;
@@ -49,7 +48,7 @@ class EnsureKaspiRequest
             ]);
 
             return KaspiResponse::http($protocol === 'receipt'
-                ? KaspiReceiptResponse::notFound(KaspiReceiptInput::responseTxnIdOf($request))
+                ? KaspiResponse::receiptNotFound(KaspiReceiptInput::responseTxnIdOf($request))
                 : KaspiResponse::error(KaspiInput::responseTxnIdOf($request)));
         }
 

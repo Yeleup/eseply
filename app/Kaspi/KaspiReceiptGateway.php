@@ -35,18 +35,18 @@ class KaspiReceiptGateway
                 'rule' => $input->error,
             ]);
 
-            return KaspiReceiptResponse::notFound($input->responseTxnId);
+            return KaspiResponse::receiptNotFound($input->responseTxnId);
         }
 
         if (! $organization->kaspi_enabled) {
-            return KaspiReceiptResponse::notFound($input->responseTxnId);
+            return KaspiResponse::receiptNotFound($input->responseTxnId);
         }
 
         $client = $this->activeClient($organization, $input->account);
         $receipt = $client instanceof Client ? $this->latestReceipt($organization, $client) : null;
 
         if (! $receipt instanceof Receipt) {
-            return KaspiReceiptResponse::notFound($input->responseTxnId);
+            return KaspiResponse::receiptNotFound($input->responseTxnId);
         }
 
         try {
@@ -55,10 +55,10 @@ class KaspiReceiptGateway
         } catch (Throwable $exception) {
             report($exception);
 
-            return KaspiReceiptResponse::failed($input->responseTxnId);
+            return KaspiResponse::receiptFailed($input->responseTxnId);
         }
 
-        return KaspiReceiptResponse::sent($input->responseTxnId, base64_encode($pdf), $filename);
+        return KaspiResponse::receiptSent($input->responseTxnId, base64_encode($pdf), $filename);
     }
 
     /**

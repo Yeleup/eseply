@@ -6,7 +6,6 @@ use App\Kaspi\KaspiActivity;
 use App\Kaspi\KaspiDeadline;
 use App\Kaspi\KaspiReceiptGateway;
 use App\Kaspi\KaspiReceiptInput;
-use App\Kaspi\KaspiReceiptResponse;
 use App\Kaspi\KaspiResponse;
 use App\Models\Organization;
 use Illuminate\Http\Request;
@@ -41,12 +40,12 @@ class KaspiReceiptController extends Controller
 
             $body = $organization instanceof Organization
                 ? $gateway->answer($organization, $input, $deadline)
-                : KaspiReceiptResponse::notFound($input->responseTxnId);
+                : KaspiResponse::receiptNotFound($input->responseTxnId);
         } catch (Throwable $exception) {
             // The database included: any failure is result 1, never a page of an error.
             report($exception);
 
-            $body = KaspiReceiptResponse::failed($input->responseTxnId);
+            $body = KaspiResponse::receiptFailed($input->responseTxnId);
         }
 
         try {

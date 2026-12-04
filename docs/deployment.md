@@ -2,7 +2,8 @@
 
 Production — один сервер `esepteu` и на нём один Docker Compose стек из `docker-compose.yml` без
 `docker-compose.override.yml`: приложение (`app`, Octane на FrankenPHP), очередь (`queue`),
-планировщик (`scheduler`), MariaDB (`db`) и Redis (`redis`). Makefile выбирает этот стек сам, по
+планировщик (`scheduler`), MariaDB (`db`), Redis (`redis`) и Gotenberg (`gotenberg`, PDF квитанций для
+Kaspi, [см. ниже](#gotenberg)). Makefile выбирает этот стек сам, по
 `APP_ENV=production` в `.env` сервера. Код лежит внутри образа, поэтому `git pull` без пересборки
 ничего не меняет: новый код выкладывает `make deploy`.
 
@@ -98,8 +99,9 @@ cd ~/eseply && make deploy
    деплое, который его принёс.
 5. `docker compose up -d --build --remove-orphans`: сборка образа, затем пересоздание контейнеров, у
    которых изменились образ или описание, — `app`, `queue`, `scheduler`. Пока пересоздаётся `app`,
-   приложение недоступно: деплой идёт с коротким простоем. `db` и `redis` пересоздаются, только если
-   изменилось их описание в `docker-compose.yml`. Если сборка упала, контейнеры остаются прежними.
+   приложение недоступно: деплой идёт с коротким простоем. `db`, `redis` и `gotenberg` пересоздаются,
+   только если изменилось их описание в `docker-compose.yml`; первый деплой с `gotenberg` скачивает
+   его образ (около 2,4 ГБ на диске). Если сборка упала, контейнеры остаются прежними.
 6. `php artisan migrate --force` в контейнере `app`. Миграции идут после запуска нового кода: несколько
    секунд новый код работает со старой схемой базы. Ошибка миграции останавливает деплой — новый код
    уже запущен, `queue:restart` не выполнен.
@@ -229,6 +231,31 @@ error: the production stack is busy: the lock is held by pid 23456 (git pull); .
 Локально (`APP_ENV` не `production`) и в git worktree блокировки нет: `make build`, `make up`,
 `make down`, `make down-volumes` и `make restart` работают как раньше. `make deploy` берёт её всегда:
 он всегда работает с production-стеком.
+
+## Gotenberg
+
+`gotenberg` — контейнер [Gotenberg](https://gotenberg.dev) (headless Chromium) из готового образа
+`gotenberg/gotenberg:8.40`: он собирает PDF квитанции, которую Kaspi запрашивает запросом `getreceipt`
+(`docs/modules/kaspi-online.md`, «getreceipt — квитанция PDF»). Остальное приложение от него не
+зависит: стек запускается и без него, а если он не работает, getreceipt отвечает Kaspi `1`
+«Ошибка формирования квитанции!» с записью в лог ошибок.
+
+- **Без опубликованного порта.** У сервиса нет `ports`: Docker публикует порты мимо файрвола, поэтому
+  Gotenberg доступен только из сети стека (`<проект>_default`), снаружи и из других проектов
+  сервера — нет. Приложение ходит к нему по имени сервиса: `GOTENBERG_URL` в `.env` (по умолчанию
+  `http://gotenberg:3000`, как в `.env.docker.example`; без ключа в `.env` берётся то же значение
+  из `docker-compose.yml`).
+- **Chromium не загружает адресов.** Gotenberg запущен с `--chromium-allow-list=^file:///tmp/.*`:
+  Chromium открывает только файлы самого преобразования, а любой адрес — внешний, внутренний,
+  адрес сайта — отклоняет (в журнале контейнера: `does not match any expression from the allowed
+  list`). Все картинки квитанции приложение кладёт внутрь HTML. Ещё выключены JavaScript в Chromium,
+  загрузка файлов по ссылкам (`downloadFrom`), вебхуки и преобразования LibreOffice.
+- **Запуск.** Chromium стартует вместе с контейнером (`--chromium-auto-start=true`), чтобы первый
+  запрос после деплоя не ждал его запуска. Проверка здоровья — `GET /health` внутри контейнера;
+  `make ps` показывает `gotenberg` в состоянии `healthy`. Журнал — `docker logs <проект>-gotenberg-1`
+  (на боевом сервере `eseply-gotenberg-1`): `make logs` его не показывает.
+- **Ресурсы.** Chromium занимает сотни мегабайт памяти, и сервер общий с one-market: после первого
+  деплоя с Gotenberg посмотреть нагрузку — `server-status esepteu`.
 
 ## Перенос на другой сервер
 

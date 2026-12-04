@@ -70,6 +70,27 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Receipt PDF (`getreceipt`)
+    |--------------------------------------------------------------------------
+    |
+    | The target time of the answer to `getreceipt`, in seconds from the moment
+    | the request came in. It bounds the wait for Gotenberg, the only long step:
+    | Gotenberg gets what is left of it less `reserve_seconds` for finishing
+    | the answer (the PDF check, the JSON, the statistics row), and is not
+    | called at all when no more than the reserve is left. Reads of the
+    | database and the statistics row have no deadline of their own, as in
+    | `check` and `pay`. Kaspi names no time limit for receipts; the 15 seconds
+    | of the payment protocol leave 5 seconds above the default.
+    |
+    */
+
+    'receipt' => [
+        'response_seconds' => (float) env('KASPI_RECEIPT_RESPONSE_SECONDS', 10),
+        'reserve_seconds' => (float) env('KASPI_RECEIPT_RESERVE_SECONDS', 1),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
     | Request log
     |--------------------------------------------------------------------------
     |

@@ -102,9 +102,13 @@ final readonly class KaspiInput
     }
 
     /**
+     * The raw query string as parameters, and whether a parameter came twice
+     * or as an array. A repeated txn_id is kept as "": it is not clear which
+     * one came. Shared with `getreceipt` (KaspiReceiptInput).
+     *
      * @return array{0: array<string, string>, 1: bool}
      */
-    private static function parameters(Request $request): array
+    public static function parameters(Request $request): array
     {
         $queryString = $request->server->get('QUERY_STRING');
 

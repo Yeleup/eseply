@@ -53,6 +53,7 @@ class BuildReceiptPrintViewData
 
     /**
      * @param  list<array{meter_number:string, previous_reading:string, current_reading:string, consumption:string, tariff_price:string, amount:string}>|null  $meterReadingLines
+     * @param  bool  $subscriberCopyOnly  Only the copy «Для абонента», whatever «Экземпляров на листе» of the template says (the PDF for Kaspi).
      * @return array{
      *     receipt: Receipt,
      *     generatedAt: Carbon,
@@ -61,7 +62,7 @@ class BuildReceiptPrintViewData
      *     templateCss: string
      * }
      */
-    public function handle(Receipt $receipt, ?array $meterReadingLines = null): array
+    public function handle(Receipt $receipt, ?array $meterReadingLines = null, bool $subscriberCopyOnly = false): array
     {
         $receipt->loadMissing([
             'billingPeriod',
@@ -74,6 +75,10 @@ class BuildReceiptPrintViewData
         $generatedAt = now();
 
         ['html' => $html, 'css' => $css, 'copiesPerPage' => $copiesPerPage] = $this->template($receipt->organization);
+
+        if ($subscriberCopyOnly) {
+            $copiesPerPage = 1;
+        }
 
         $copyTitles = $copiesPerPage === 1
             ? ['Для абонента']

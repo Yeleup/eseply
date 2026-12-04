@@ -35,4 +35,13 @@ return [
         ],
     ],
 
+    /*
+     * Gotenberg (headless Chromium) turns the HTML of a receipt into PDF for
+     * the Kaspi `getreceipt` request. A service of the Docker stack, reachable
+     * only inside its network (docs/deployment.md).
+     */
+    'gotenberg' => [
+        'url' => env('GOTENBERG_URL', 'http://gotenberg:3000'),
+    ],
+
 ];

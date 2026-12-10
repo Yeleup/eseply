@@ -772,6 +772,239 @@ test('check: повтор txn_id отдаёт первый ответ, даже 
         ->and(KaspiOperation::query()->sole()->retries_count)->toBe(1);
 });
 
+// --- check: известный номер Kaspi и другой лицевой счёт (#50) ----------------------
+
+// The answer of the second subscriber of these tests to the number of the samples.
+const KASPI_SAMPLE_CHECK_FOUND_SECOND = '{"txn_id":"48213377188","result":0,"sum":1870.50,"comment":"","fields":{"field1":{"@name":"Абонент","#text":"Петров П. П."},"field2":{"@name":"Долг на 24.11.2026","#text":"1870.50"},"field3":{"@name":"Адрес","#text":"ул. Сейфуллина, д. 8, кв. 14"}}}';
+
+const KASPI_SAMPLE_ERROR_OF_SAMPLE_NUMBER = '{"txn_id":"48213377188","result":5,"comment":"Приём оплат недоступен"}';
+
+/**
+ * The subscriber of the samples (100417, «Иванов И. И.», долг 4250.00) and a
+ * second one (100418, «Петров П. П.», «ул. Сейфуллина, д. 8, кв. 14», долг 1870.50).
+ *
+ * @return array{organization: Organization, utilityService: UtilityService, billingPeriod: BillingPeriod, first: Client, second: Client}
+ */
+function kaspiTwoAccounts(): array
+{
+    ['organization' => $organization, 'utilityService' => $utilityService, 'billingPeriod' => $billingPeriod] = kaspiOrganization();
+
+    $first = kaspiClient($organization, $utilityService, kaspiAddress($organization));
+    kaspiOpeningBalance($first, $billingPeriod, 4250);
+
+    $second = kaspiClient($organization, $utilityService, [
+        'account_number' => '100418',
+        'name' => 'Петров Пётр Павлович',
+        'iin' => '900101300011',
+        'phone' => '+77010000011',
+        ...kaspiAddress($organization, ['house' => '8', 'apartment' => '14'], 'ул. Сейфуллина'),
+    ]);
+    kaspiOpeningBalance($second, $billingPeriod, 1870.50);
+
+    return compact('organization', 'utilityService', 'billingPeriod', 'first', 'second');
+}
+
+test('check: известный номер Kaspi и другой лицевой счёт — ответ по своему счёту и своя строка журнала', function (): void {
+    ['organization' => $organization, 'utilityService' => $utilityService, 'second' => $second] = kaspiTwoAccounts();
+    $withoutAddress = kaspiClient($organization, $utilityService, ['account_number' => '100419', 'name' => 'Сидорова Анна Борисовна', 'iin' => '900101300012', 'phone' => '+77010000012']);
+
+    expect(kaspiGet($organization, kaspiCheckQuery())->getContent())->toBe(KASPI_SAMPLE_CHECK_FOUND);
+
+    $secondAnswer = kaspiGet($organization, kaspiCheckQuery('48213377188', '100418'));
+
+    // Both the sum Kaspi offers to pay and the line «Долг» are the second account's.
+    expect($secondAnswer->getContent())->toBe(KASPI_SAMPLE_CHECK_FOUND_SECOND)
+        ->and($secondAnswer->json('sum'))->toBe(1870.5)
+        ->and($secondAnswer->json('fields.field2.#text'))->toBe('1870.50')
+        ->and($secondAnswer->json('fields.field1.#text'))->toBe('Петров П. П.');
+
+    $withoutAddressAnswer = kaspiGet($organization, kaspiCheckQuery('48213377188', '100419'));
+
+    expect($withoutAddressAnswer->json('result'))->toBe(0)
+        ->and($withoutAddressAnswer->json('fields.field1.#text'))->toBe('Сидорова А. Б.')
+        ->and($withoutAddressAnswer->json('fields.field2.#text'))->toBe('0.00')
+        ->and($withoutAddressAnswer->getContent())->not->toContain('Адрес');
+
+    $rows = KaspiOperation::query()->where('txn_id', '48213377188')->orderBy('id')->get();
+
+    expect($rows)->toHaveCount(3)
+        ->and($rows->pluck('account')->all())->toBe(['100417', '100418', '100419'])
+        ->and($rows->every(fn (KaspiOperation $row): bool => $row->command === KaspiCommand::Check && $row->organization_id === $organization->id))->toBeTrue()
+        ->and($rows->pluck('holds_txn_id')->all())->toBe([true, null, null])
+        ->and($rows->pluck('client_id')->all())->toBe([$rows[0]->client_id, $second->id, $withoutAddress->id])
+        ->and($rows->pluck('debt')->all())->toBe(['4250.00', '1870.50', '0.00'])
+        ->and($rows->pluck('state')->unique()->all())->toBe([KaspiOperationState::Found])
+        ->and($rows->pluck('last_result')->all())->toBe([0, 0, 0])
+        ->and($rows->pluck('response')->all())->toBe([KASPI_SAMPLE_CHECK_FOUND, KASPI_SAMPLE_CHECK_FOUND_SECOND, $withoutAddressAnswer->getContent()])
+        // The first row is not touched: no repeat, no mismatch.
+        ->and($rows->pluck('retries_count')->all())->toBe([0, 0, 0])
+        ->and($rows->pluck('retry_mismatch')->all())->toBe([false, false, false]);
+});
+
+test('check: известный номер Kaspi и счёт, которого нет в организации, — 1, при выключенном приёме — 5; у каждого своя строка', function (): void {
+    ['organization' => $organization, 'utilityService' => $utilityService] = kaspiTwoAccounts();
+    kaspiClient($organization, $utilityService, ['account_number' => '100523', 'status' => 'inactive', 'iin' => '900101300002', 'phone' => '+77010000003']);
+
+    ['organization' => $other, 'utilityService' => $otherService] = kaspiOrganization();
+    kaspiClient($other, $otherService, ['account_number' => '100777', 'name' => 'Ахметова Дана', 'iin' => '900101300003', 'phone' => '+77010000004']);
+
+    $notFound = '{"txn_id":"48213377188","result":1,"comment":"Абонент не найден"}';
+
+    expect(kaspiGet($organization, kaspiCheckQuery())->getContent())->toBe(KASPI_SAMPLE_CHECK_FOUND)
+        ->and(kaspiGet($organization, kaspiCheckQuery('48213377188', '100999'))->getContent())->toBe($notFound)
+        ->and(kaspiGet($organization, kaspiCheckQuery('48213377188', '100523'))->getContent())->toBe($notFound)
+        ->and(kaspiGet($organization, kaspiCheckQuery('48213377188', '100777'))->getContent())->toBe($notFound);
+
+    $organization->forceFill(['kaspi_enabled' => false])->save();
+
+    expect(kaspiGet($organization, kaspiCheckQuery('48213377188', '100418'))->getContent())->toBe(KASPI_SAMPLE_ERROR_OF_SAMPLE_NUMBER);
+
+    $rows = KaspiOperation::query()->where('txn_id', '48213377188')->orderBy('id')->get();
+
+    expect($rows->pluck('account')->all())->toBe(['100417', '100999', '100523', '100777', '100418'])
+        ->and($rows->pluck('state')->all())->toBe([
+            KaspiOperationState::Found,
+            KaspiOperationState::NotFound,
+            KaspiOperationState::NotFound,
+            KaspiOperationState::NotFound,
+            KaspiOperationState::Error,
+        ])
+        ->and($rows->pluck('last_result')->all())->toBe([0, 1, 1, 1, 5])
+        ->and($rows->pluck('response')->all())->toBe([KASPI_SAMPLE_CHECK_FOUND, $notFound, $notFound, $notFound, KASPI_SAMPLE_ERROR_OF_SAMPLE_NUMBER])
+        ->and($rows->slice(1)->pluck('client_id')->unique()->all())->toBe([null])
+        ->and($rows->slice(1)->pluck('debt')->unique()->all())->toBe([null])
+        ->and($rows->last()->state_reason)->toBe('Приём оплат выключен')
+        ->and($rows->pluck('retries_count')->sum())->toBe(0)
+        // The other organization knows nothing of this number.
+        ->and(KaspiOperation::query()->where('organization_id', $other->id)->exists())->toBeFalse();
+});
+
+test('check: строка новой пары номера и счёта не записалась в срок — Kaspi получает 5, строки нет', function (string $failure): void {
+    ['organization' => $organization] = kaspiTwoAccounts();
+
+    expect(kaspiGet($organization, kaspiCheckQuery())->getContent())->toBe(KASPI_SAMPLE_CHECK_FOUND);
+
+    if ($failure === 'deadline') {
+        config(['kaspi.lock_wait_seconds' => 0]);
+    } else {
+        KaspiOperation::creating(function (): void {
+            throw new RuntimeException('База недоступна в тесте.');
+        });
+    }
+
+    expect(kaspiGet($organization, kaspiCheckQuery('48213377188', '100418'))->getContent())->toBe(KASPI_SAMPLE_ERROR_OF_SAMPLE_NUMBER);
+
+    KaspiOperation::flushEventListeners();
+    Model::clearBootedModels();
+
+    $row = KaspiOperation::query()->sole();
+
+    expect($row->account)->toBe('100417')
+        ->and($row->retries_count)->toBe(0)
+        ->and(DB::table('kaspi_operation_retries')->count())->toBe(0);
+})->with([
+    'срок истёк' => ['deadline'],
+    'сбой записи' => ['failure'],
+]);
+
+test('check: повтор пары номера и счёта отдаёт её первый ответ слово в слово, даже если долг изменился, и считается в её строке', function (): void {
+    ['organization' => $organization, 'billingPeriod' => $billingPeriod, 'second' => $second] = kaspiTwoAccounts();
+
+    expect(kaspiGet($organization, kaspiCheckQuery())->getContent())->toBe(KASPI_SAMPLE_CHECK_FOUND)
+        ->and(kaspiGet($organization, kaspiCheckQuery('48213377188', '100418'))->getContent())->toBe(KASPI_SAMPLE_CHECK_FOUND_SECOND);
+
+    Payment::query()->create([
+        'organization_id' => $organization->id,
+        'client_id' => $second->id,
+        'billing_period_id' => $billingPeriod->id,
+        'amount' => 1000,
+    ]);
+
+    expect(kaspiGet($organization, kaspiCheckQuery('48213377188', '100418'))->getContent())->toBe(KASPI_SAMPLE_CHECK_FOUND_SECOND)
+        ->and(kaspiGet($organization, kaspiCheckQuery('48213377188', '100418'))->getContent())->toBe(KASPI_SAMPLE_CHECK_FOUND_SECOND)
+        // The pair of the first request repeats as before.
+        ->and(kaspiGet($organization, kaspiCheckQuery())->getContent())->toBe(KASPI_SAMPLE_CHECK_FOUND)
+        // A new number counts the debt anew: the repeats did not.
+        ->and(kaspiGet($organization, kaspiCheckQuery('48213377189', '100418'))->json('fields.field2.#text'))->toBe('870.50');
+
+    $rows = KaspiOperation::query()->where('txn_id', '48213377188')->get()->keyBy('account');
+
+    expect($rows)->toHaveCount(2)
+        ->and($rows['100418']->retries_count)->toBe(2)
+        ->and($rows['100418']->last_retry_at)->not->toBeNull()
+        ->and($rows['100418']->retry_mismatch)->toBeFalse()
+        ->and($rows['100418']->last_result)->toBe(0)
+        ->and($rows['100418']->debt)->toBe('1870.50')
+        ->and($rows['100418']->response)->toBe(KASPI_SAMPLE_CHECK_FOUND_SECOND)
+        ->and($rows['100417']->retries_count)->toBe(1)
+        ->and($rows['100417']->retry_mismatch)->toBeFalse();
+});
+
+test('номер Kaspi закреплён за одной командой: pay с номером проверок — 5 в самой ранней строке check, check с номером оплаты — 5 в строке оплаты', function (): void {
+    ['organization' => $organization] = kaspiTwoAccounts();
+
+    kaspiGet($organization, kaspiCheckQuery());
+    kaspiGet($organization, kaspiCheckQuery('48213377188', '100418'));
+
+    // The number has two check rows: a pay of either account gets 5, counted in the earliest.
+    expect(kaspiGet($organization, kaspiPayQuery('48213377188', '100418', '1870.50'))->getContent())->toBe(KASPI_SAMPLE_ERROR_OF_SAMPLE_NUMBER)
+        ->and(kaspiGet($organization, kaspiPayQuery('48213377188', '100417', '4250.00'))->getContent())->toBe(KASPI_SAMPLE_ERROR_OF_SAMPLE_NUMBER);
+
+    $checks = KaspiOperation::query()->where('txn_id', '48213377188')->orderBy('id')->get();
+
+    expect($checks)->toHaveCount(2)
+        ->and($checks->pluck('command')->unique()->all())->toBe([KaspiCommand::Check])
+        ->and($checks[0]->account)->toBe('100417')
+        ->and($checks[0]->retries_count)->toBe(2)
+        ->and($checks[0]->retry_mismatch)->toBeTrue()
+        ->and($checks[0]->last_result)->toBe(5)
+        ->and($checks[1]->retries_count)->toBe(0)
+        ->and($checks[1]->retry_mismatch)->toBeFalse()
+        ->and($checks[1]->last_result)->toBe(0)
+        ->and(Payment::query()->where('external_payment_id', '48213377188')->exists())->toBeFalse();
+
+    // A payment's number: a check of any account gets 5, counted in the payment's row.
+    expect(kaspiGet($organization, kaspiPayQuery())->json('result'))->toBe(0);
+
+    $payment = Payment::query()->where('external_payment_id', '48213377190')->sole();
+    $error = '{"txn_id":"48213377190","result":5,"comment":"Приём оплат недоступен"}';
+
+    expect(kaspiGet($organization, kaspiCheckQuery('48213377190', '100418'))->getContent())->toBe($error)
+        ->and(kaspiGet($organization, kaspiCheckQuery('48213377190', '100417'))->getContent())->toBe($error)
+        // The payment itself still answers by its state.
+        ->and(kaspiGet($organization, kaspiPayQuery('48213377190', '100418', '1.00'))->getContent())->toBe(kaspiPostedSample($payment));
+
+    $pay = KaspiOperation::query()->where('txn_id', '48213377190')->sole();
+
+    expect($pay->command)->toBe(KaspiCommand::Pay)
+        ->and($pay->state)->toBe(KaspiOperationState::Posted)
+        ->and($pay->retries_count)->toBe(3)
+        ->and($pay->retry_mismatch)->toBeTrue()
+        ->and(Payment::query()->where('external_payment_id', '48213377190')->count())->toBe(1);
+});
+
+test('база не допускает две строки check одной пары, две строки pay одного номера и строку pay с номером проверки', function (): void {
+    ['organization' => $organization] = kaspiTwoAccounts();
+
+    kaspiGet($organization, kaspiCheckQuery());
+    kaspiGet($organization, kaspiCheckQuery('48213377188', '100418'));
+    kaspiGet($organization, kaspiPayQuery());
+
+    $row = fn (array $attributes): Closure => fn () => DB::transaction(fn () => KaspiOperation::query()->create([
+        'organization_id' => $organization->id,
+        'account' => '100417',
+        'received_at' => now(),
+        'state' => KaspiOperationState::NotFound,
+        'last_result' => 1,
+        ...$attributes,
+    ]));
+
+    expect($row(['command' => KaspiCommand::Check, 'txn_id' => '48213377188', 'account' => '100418', 'holds_txn_id' => null]))->toThrow(UniqueConstraintViolationException::class)
+        ->and($row(['command' => KaspiCommand::Pay, 'txn_id' => '48213377188', 'account' => '100555', 'holds_txn_id' => true]))->toThrow(UniqueConstraintViolationException::class)
+        ->and($row(['command' => KaspiCommand::Pay, 'txn_id' => '48213377190', 'account' => '100418', 'holds_txn_id' => true]))->toThrow(UniqueConstraintViolationException::class)
+        ->and(KaspiOperation::query()->count())->toBe(3);
+});
+
 // --- pay ---------------------------------------------------------------------------
 
 test('pay проводит оплату Kaspi и пересчитывает квитанцию', function (): void {

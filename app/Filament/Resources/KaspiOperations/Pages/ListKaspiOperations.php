@@ -27,7 +27,7 @@ class ListKaspiOperations extends ListRecords
 
     public function getSubheading(): string|Htmlable|null
     {
-        return 'Одна строка на операцию Kaspi (номер Kaspi): повторы считаются в ней же. «В обработке» проведётся само после закрытия месяца, повтор Kaspi для этого не нужен.';
+        return 'Одна строка на операцию Kaspi: у оплаты — номер Kaspi, у проверки — номер Kaspi и лицевой счёт; повторы считаются в ней же. «В обработке» проведётся само после закрытия месяца, повтор Kaspi для этого не нужен.';
     }
 
     /**

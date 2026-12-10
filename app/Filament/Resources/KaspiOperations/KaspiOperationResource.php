@@ -14,8 +14,9 @@ use Illuminate\Database\Eloquent\Model;
 use UnitEnum;
 
 /**
- * Journal of Kaspi online: one row per Kaspi operation, for disputes, finding
- * errors and the reconciliation with Kaspi's register. Read only.
+ * Journal of Kaspi online: one row per Kaspi operation — a payment's number, a
+ * check's pair of the number and the account — for disputes, finding errors
+ * and the reconciliation with Kaspi's register. Read only.
  */
 class KaspiOperationResource extends Resource
 {

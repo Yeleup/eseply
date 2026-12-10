@@ -537,6 +537,114 @@ test('отметка расхождения в повторе зависит о�
         ->assertTableColumnHasDescription('state', 'ответ: 0 · расхождение в повторе: ответ по первому запросу', $check);
 });
 
+test('журнал: каждая пара номера Kaspi и лицевого счёта — своя строка со своим абонентом, долгом и пометкой; поиск по счёту находит её', function (): void {
+    ['organization' => $organization, 'client' => $client] = kaspiJournalFixture();
+    $second = Client::factory()->for($organization)->create([
+        'account_number' => '100418',
+        'name' => 'Петров Пётр Павлович',
+        'status' => 'active',
+    ]);
+    kaspiJournalActingAs($organization);
+
+    $first = KaspiOperation::factory()->forClient($client)->create([
+        'txn_id' => '48213377188',
+        'state' => KaspiOperationState::Found,
+        'last_result' => 0,
+        'debt' => 4250,
+        'received_at' => '2026-11-24 10:15:20',
+    ]);
+    $secondPair = KaspiOperation::factory()->forClient($second)->create([
+        'txn_id' => '48213377188',
+        'holds_txn_id' => null,
+        'state' => KaspiOperationState::Found,
+        'last_result' => 0,
+        'debt' => 1870.50,
+        'received_at' => '2026-11-24 10:15:22',
+        'retries_count' => 1,
+        'last_retry_at' => '2026-11-24 10:15:26',
+    ]);
+    $notFound = KaspiOperation::factory()->create([
+        'organization_id' => $organization->id,
+        'txn_id' => '48213377188',
+        'holds_txn_id' => null,
+        'account' => '100999',
+        'received_at' => '2026-11-24 10:15:24',
+    ]);
+    $alone = KaspiOperation::factory()->forClient($client)->create([
+        'txn_id' => '48213377189',
+        'state' => KaspiOperationState::Found,
+        'last_result' => 0,
+        'debt' => 4250,
+        'received_at' => '2026-11-24 10:15:10',
+    ]);
+
+    Livewire::test(ListKaspiOperations::class)
+        ->assertOk()
+        ->assertSee('Одна строка на операцию Kaspi: у оплаты — номер Kaspi, у проверки — номер Kaspi и лицевой счёт; повторы считаются в ней же.')
+        ->assertCanSeeTableRecords([$notFound, $secondPair, $first, $alone], inOrder: true)
+        ->assertTableColumnFormattedStateSet('account', 'Иванов Илья Игоревич', $first)
+        ->assertTableColumnHasDescription('account', 'л/с 100417', $first)
+        ->assertTableColumnFormattedStateSet('account', 'Петров Пётр Павлович', $secondPair)
+        ->assertTableColumnHasDescription('account', 'л/с 100418', $secondPair)
+        ->assertTableColumnFormattedStateSet('account', '—', $notFound)
+        ->assertTableColumnHasDescription('account', 'л/с 100999', $notFound)
+        ->assertTableColumnHasDescription('state', 'ответ: 0 · долг 4 250,00 ₸ · номер Kaspi был и у другого счёта', $first)
+        ->assertTableColumnHasDescription('state', 'ответ: 0 · долг 1 870,50 ₸ · номер Kaspi был и у другого счёта', $secondPair)
+        ->assertTableColumnHasDescription('state', 'ответ: 1 · номер Kaspi был и у другого счёта', $notFound)
+        ->assertTableColumnHasDescription('state', 'ответ: 0 · долг 4 250,00 ₸', $alone)
+        ->assertTableColumnHasDescription('retries_count', '24.11.2026 10:15:26', $secondPair)
+        ->searchTable('100418')
+        ->assertCanSeeTableRecords([$secondPair])
+        ->assertCanNotSeeTableRecords([$first, $notFound, $alone])
+        ->searchTable('48213377188')
+        ->assertCanSeeTableRecords([$first, $secondPair, $notFound])
+        ->assertCanNotSeeTableRecords([$alone]);
+});
+
+test('журнал: пометка «номер Kaspi был и у другого счёта» — только по своей организации, и вместе с расхождением в повторе', function (): void {
+    ['organization' => $organization, 'client' => $client, 'billingPeriod' => $billingPeriod] = kaspiJournalFixture();
+
+    // The same number in another organization, with another account: created
+    // before the tenant is set, or the factory would put it in the tenant.
+    $other = Organization::factory()->create();
+    $foreign = KaspiOperation::factory()->create(['organization_id' => $other->id, 'txn_id' => '48213377188', 'account' => '100555']);
+
+    expect($foreign->organization_id)->toBe($other->id);
+
+    kaspiJournalActingAs($organization);
+
+    $own = KaspiOperation::factory()->forClient($client)->create([
+        'txn_id' => '48213377188',
+        'state' => KaspiOperationState::Found,
+        'last_result' => 0,
+        'debt' => 4250,
+    ]);
+
+    // A check whose number came with another account and got a pay of its number.
+    $shared = KaspiOperation::factory()->forClient($client)->create([
+        'txn_id' => '48213377191',
+        'state' => KaspiOperationState::Found,
+        'last_result' => 5,
+        'debt' => 4250,
+        'retry_mismatch' => true,
+    ]);
+    KaspiOperation::factory()->create([
+        'organization_id' => $organization->id,
+        'txn_id' => '48213377191',
+        'holds_txn_id' => null,
+        'account' => '100999',
+    ]);
+
+    $pay = kaspiJournalPosted($client, $billingPeriod, '48213377190', 4250, '2026-11-24 10:15:21', '2026-11-24 10:15:28');
+
+    Livewire::test(ListKaspiOperations::class)
+        ->assertCanSeeTableRecords([$own, $shared, $pay])
+        ->assertCanNotSeeTableRecords([$foreign])
+        ->assertTableColumnHasDescription('state', 'ответ: 0 · долг 4 250,00 ₸', $own)
+        ->assertTableColumnHasDescription('state', 'ответ: 5 · долг 4 250,00 ₸ · номер Kaspi был и у другого счёта · расхождение в повторе: ответ по первому запросу', $shared)
+        ->assertTableColumnHasDescription('state', 'ответ: 0', $pay);
+});
+
 test('выгрузка идёт порциями по ключу: операция, пришедшая во время выгрузки, не повторяет строку и не попадает в файл', function (): void {
     ['organization' => $organization, 'client' => $client, 'billingPeriod' => $billingPeriod] = kaspiJournalFixture();
 

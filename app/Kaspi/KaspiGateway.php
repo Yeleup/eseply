@@ -17,8 +17,12 @@ use Throwable;
  * `check` and `pay` of one organization, after the sender, the uid and the
  * input have been checked.
  *
+ * An operation of `pay` is the Kaspi number, an operation of `check` the pair
+ * of the number and the account. A number belongs to one command in the
+ * organization: the row that holds it (`holds_txn_id`) is unique per number.
+ *
  * An answer other than 5 goes out only after its operation is saved: a
- * repeated `txn_id` must always find the first answer. No statement waits
+ * repeated request must always find the first answer. No statement waits
  * for a lock; a try that meets one is repeated within the deadline.
  */
 final class KaspiGateway
@@ -26,24 +30,27 @@ final class KaspiGateway
     public function __construct(private readonly PostKaspiOperation $posting) {}
 
     /**
-     * Find the subscriber and the debt; a repeated `txn_id` gets the first answer.
+     * Find the subscriber and the debt of the account. A repeat of the pair of
+     * the number and the account gets the pair's first answer; a known number
+     * with another account is a new pair with an answer of its own; the number
+     * of a payment gets 5, counted in the payment's row.
      */
     public function check(Organization $organization, KaspiInput $input, KaspiDeadline $deadline, CarbonInterface $receivedAt): string
     {
-        $known = $this->knownOperation($organization, $input);
+        [$known, $isNewNumber] = $this->knownForCheck($organization, $input);
 
         if ($known instanceof KaspiOperation) {
             return $this->repeat($known, $input, $deadline, $receivedAt);
         }
 
         if (! $organization->kaspi_enabled) {
-            return $this->recordCheck($organization, $input, KaspiOperationState::Error, KaspiResponse::error($input->txnId), $deadline, $receivedAt, reason: 'Приём оплат выключен');
+            return $this->recordCheck($organization, $input, KaspiOperationState::Error, KaspiResponse::error($input->txnId), $deadline, $receivedAt, $isNewNumber, reason: 'Приём оплат выключен');
         }
 
         $client = $this->activeClient($organization, $input->account);
 
         if (! $client instanceof Client) {
-            return $this->recordCheck($organization, $input, KaspiOperationState::NotFound, KaspiResponse::checkNotFound($input->txnId), $deadline, $receivedAt);
+            return $this->recordCheck($organization, $input, KaspiOperationState::NotFound, KaspiResponse::checkNotFound($input->txnId), $deadline, $receivedAt, $isNewNumber);
         }
 
         $debt = KaspiDebt::for($organization, $client);
@@ -55,6 +62,7 @@ final class KaspiGateway
             KaspiResponse::checkFound($input->txnId, KaspiPayerName::for($client), $debt, $receivedAt->format('d.m.Y'), ClientAddress::forCashDesk($client)),
             $deadline,
             $receivedAt,
+            $isNewNumber,
             client: $client,
             debt: $debt,
         );
@@ -65,8 +73,9 @@ final class KaspiGateway
      */
     public function pay(Organization $organization, KaspiInput $input, KaspiDeadline $deadline, CarbonInterface $receivedAt): string
     {
-        // A repeat is answered from the saved operation first, without any month lock.
-        $known = $this->knownOperation($organization, $input);
+        // A repeat is answered from the saved operation first, without any month
+        // lock: the payment of the number, or its earliest check, which gives 5.
+        $known = $this->firstOperationOf($organization, $input);
 
         if ($known instanceof KaspiOperation) {
             return $this->repeat($known, $input, $deadline, $receivedAt);
@@ -87,6 +96,8 @@ final class KaspiGateway
                 'organization_id' => $organization->getKey(),
                 'command' => KaspiCommand::Pay,
                 'txn_id' => $input->txnId,
+                // A payment always holds its number: a check of it, saved first or concurrently, makes this insert fail.
+                'holds_txn_id' => true,
                 'client_id' => $client->getKey(),
                 'account' => $input->account,
                 'sum' => $input->sum,
@@ -98,7 +109,7 @@ final class KaspiGateway
             ]));
         } catch (UniqueConstraintViolationException) {
             // The same txn_id arrived twice at once: the other request saved it first.
-            $known = $this->knownOperation($organization, $input);
+            $known = $this->firstOperationOf($organization, $input);
 
             return $known instanceof KaspiOperation ? $this->repeat($known, $input, $deadline, $receivedAt) : KaspiResponse::error($input->txnId);
         } catch (Throwable $exception) {
@@ -139,7 +150,8 @@ final class KaspiGateway
     }
 
     /**
-     * The answer to a repeated `txn_id` follows the current state of the
+     * The answer to a repeat — of a payment's number, of a check's pair, or of
+     * a number with the other command — follows the current state of the
      * operation, whatever the repeat says. The repeat itself — its time, its
      * code and whether its data differ — is written to the repeat log at once,
      * which waits for no lock, and folded into the journal row when the row is
@@ -210,6 +222,11 @@ final class KaspiGateway
      * repeat must get the same answer, never a new calculation. If the row is
      * not saved within the deadline — a held subscriber row, a failed
      * database — Kaspi gets 5.
+     *
+     * The first row of a number holds it. When another request saved the
+     * number first, this request answers as a repeat if it saved this pair or
+     * a payment; otherwise it was another account's `check`, and the row is
+     * saved once more as a later row of the number, with the same answer.
      */
     private function recordCheck(
         Organization $organization,
@@ -218,42 +235,88 @@ final class KaspiGateway
         string $body,
         KaspiDeadline $deadline,
         CarbonInterface $receivedAt,
+        bool $holdsNumber,
         ?Client $client = null,
         ?string $debt = null,
         ?string $reason = null,
     ): string {
-        try {
-            $deadline->retryWithoutWaiting(fn (): KaspiOperation => KaspiOperation::query()->create([
-                'organization_id' => $organization->getKey(),
-                'command' => KaspiCommand::Check,
-                'txn_id' => $input->txnId,
-                'client_id' => $client?->getKey(),
-                'account' => $input->account,
-                'debt' => $debt,
-                'received_at' => $receivedAt,
-                'state' => $state,
-                'state_reason' => $reason,
-                'last_result' => KaspiResponse::resultOf($body),
-                'response' => $body,
-            ]));
-        } catch (UniqueConstraintViolationException) {
-            $known = $this->knownOperation($organization, $input);
+        while (true) {
+            try {
+                $deadline->retryWithoutWaiting(fn (): KaspiOperation => KaspiOperation::query()->create([
+                    'organization_id' => $organization->getKey(),
+                    'command' => KaspiCommand::Check,
+                    'txn_id' => $input->txnId,
+                    'holds_txn_id' => $holdsNumber ?: null,
+                    'client_id' => $client?->getKey(),
+                    'account' => $input->account,
+                    'debt' => $debt,
+                    'received_at' => $receivedAt,
+                    'state' => $state,
+                    'state_reason' => $reason,
+                    'last_result' => KaspiResponse::resultOf($body),
+                    'response' => $body,
+                ]));
 
-            return $known instanceof KaspiOperation ? $this->repeat($known, $input, $deadline, $receivedAt) : KaspiResponse::error($input->txnId);
-        } catch (Throwable $exception) {
-            self::reportUnlessLockTimeout($exception);
+                return $body;
+            } catch (UniqueConstraintViolationException) {
+                [$known, $isNewNumber] = $this->knownForCheck($organization, $input);
 
-            return KaspiResponse::error($input->txnId);
+                if ($known instanceof KaspiOperation) {
+                    return $this->repeat($known, $input, $deadline, $receivedAt);
+                }
+
+                // Only a row that held the number can meet another check of it;
+                // rows are never deleted, so the number is known now.
+                if (! $holdsNumber || $isNewNumber) {
+                    return KaspiResponse::error($input->txnId);
+                }
+
+                $holdsNumber = false;
+            } catch (Throwable $exception) {
+                self::reportUnlessLockTimeout($exception);
+
+                return KaspiResponse::error($input->txnId);
+            }
         }
-
-        return $body;
     }
 
-    private function knownOperation(Organization $organization, KaspiInput $input): ?KaspiOperation
+    /**
+     * The row a `check` repeats — the payment of its number, or the row of its
+     * pair — and whether no row has its number yet.
+     *
+     * @return array{0: KaspiOperation|null, 1: bool}
+     */
+    private function knownForCheck(Organization $organization, KaspiInput $input): array
+    {
+        $first = $this->firstOperationOf($organization, $input);
+
+        if (! $first instanceof KaspiOperation) {
+            return [null, true];
+        }
+
+        if ($first->isPay() || $first->account === $input->account) {
+            return [$first, false];
+        }
+
+        $pair = KaspiOperation::query()
+            ->where('organization_id', $organization->getKey())
+            ->where('txn_id', $input->txnId)
+            ->where('account', $input->account)
+            ->first();
+
+        return [$pair, false];
+    }
+
+    /**
+     * The earliest row of the number in the organization: its payment, which
+     * is its only row, or its earliest `check`.
+     */
+    private function firstOperationOf(Organization $organization, KaspiInput $input): ?KaspiOperation
     {
         return KaspiOperation::query()
             ->where('organization_id', $organization->getKey())
             ->where('txn_id', $input->txnId)
+            ->orderBy('id')
             ->first();
     }
 

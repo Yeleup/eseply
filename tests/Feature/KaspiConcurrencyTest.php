@@ -21,14 +21,17 @@ use App\PaymentMethod;
 use Illuminate\Database\Connection;
 use Illuminate\Foundation\Testing\RefreshDatabaseState;
 use Illuminate\Process\InvokedProcess;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Process;
+use Illuminate\Support\Facades\Schema;
 
 /*
  * Concurrent requests on separate database connections: every side runs in its
  * own PHP process (tests/Support/kaspi-concurrency-worker.php). The data is
- * committed, so this file does not use RefreshDatabase: it wipes and migrates
+ * committed — and so is the schema a migration test changes, which MariaDB
+ * commits at once —, so this file does not use RefreshDatabase: it wipes and migrates
  * the database itself — only after it proved that the database is the test
  * database `make test` chose — and makes the next RefreshDatabase test
  * migrate again.
@@ -652,4 +655,205 @@ test('подбор «в обработке»: занятый абонент не
         ->and($lockedOperation->refresh()->state)->toBe(KaspiOperationState::Pending)
         ->and($lockedOperation->state_reason)->toBe('Не дождались блокировки, проведётся автоматически')
         ->and($lockedOperation->posting_attempted_at)->not->toBeNull();
+});
+
+// --- Номер Kaspi и лицевой счёт (#50) ------------------------------------------------
+
+/**
+ * The subscribers of the fixture under names of their own, so the answers differ.
+ *
+ * @return array{organization: Organization, client: Client, other: Client}
+ */
+function concurrencyNamedAccounts(): array
+{
+    ['organization' => $organization, 'client' => $client, 'other' => $other] = concurrencyFixture();
+
+    $client->forceFill(['name' => 'Иванов Илья Игоревич'])->save();
+    $other->forceFill(['name' => 'Петров Пётр Павлович'])->save();
+
+    return compact('organization', 'client', 'other');
+}
+
+test('одновременные check с одним номером и разными счетами: у каждого своя строка и свой ответ', function (): void {
+    ['organization' => $organization, 'client' => $client, 'other' => $other] = concurrencyNamedAccounts();
+
+    // Each insert reads its subscriber for the foreign key: both sides have
+    // read that the number is new and wait at their insert before either saves.
+    DB::beginTransaction();
+    DB::select('select id from clients where id in (?, ?) for update', [$client->id, $other->id]);
+
+    $results = concurrencyRun(
+        [
+            concurrencyCheck($organization, '48213379801', '100417'),
+            concurrencyCheck($organization, '48213379801', '100418'),
+        ],
+        whileBlocked: fn () => DB::commit(),
+    );
+
+    $rows = KaspiOperation::query()->where('txn_id', '48213379801')->get()->keyBy('account');
+
+    expect($rows)->toHaveCount(2)
+        ->and($rows->pluck('account')->sort()->values()->all())->toBe(['100417', '100418'])
+        ->and($rows->where('holds_txn_id', true))->toHaveCount(1)
+        ->and($rows['100417']->client_id)->toBe($client->id)
+        ->and($rows['100418']->client_id)->toBe($other->id)
+        ->and($results[0]['body'])->toBe($rows['100417']->response)
+        ->and($results[1]['body'])->toBe($rows['100418']->response)
+        ->and(json_decode($results[0]['body'], true)['fields']['field1']['#text'])->toBe('Иванов И. И.')
+        ->and(json_decode($results[1]['body'], true)['fields']['field1']['#text'])->toBe('Петров П. П.')
+        ->and($rows->sum('retries_count'))->toBe(0)
+        ->and(DB::table('kaspi_operation_retries')->count())->toBe(0);
+});
+
+test('одновременные check с одним номером и одним счётом: одна строка, второй получает ответ первого', function (): void {
+    ['organization' => $organization, 'client' => $client] = concurrencyNamedAccounts();
+
+    DB::beginTransaction();
+    DB::select('select id from clients where id = ? for update', [$client->id]);
+
+    $results = concurrencyRun(
+        [
+            concurrencyCheck($organization, '48213379802', '100417'),
+            concurrencyCheck($organization, '48213379802', '100417'),
+        ],
+        whileBlocked: fn () => DB::commit(),
+    );
+
+    $row = KaspiOperation::query()->where('txn_id', '48213379802')->sole();
+    KaspiRetryLog::fold($row->id);
+
+    expect($results[0]['body'])->toBe($row->response)
+        ->and($results[1]['body'])->toBe($row->response)
+        ->and($row->refresh()->retries_count)->toBe(1)
+        ->and($row->retry_mismatch)->toBeFalse();
+});
+
+test('одновременные check и pay с одним номером: строки check и pay с одним номером не появляются, второй получает 5 в строке первого', function (string $first): void {
+    ['organization' => $organization, 'client' => $client, 'other' => $other] = concurrencyNamedAccounts();
+
+    // The check is of the first subscriber, the pay of the second. Each side's
+    // subscriber is held by its own connection: both sides have read that the
+    // number is new and wait at their insert; the side let go first saves it.
+    $firstHeld = $first === 'check' ? $client : $other;
+    $secondHeld = $first === 'check' ? $other : $client;
+
+    $second = concurrencySecondConnection();
+    DB::beginTransaction();
+    DB::select('select id from clients where id = ? for update', [$firstHeld->id]);
+    $second->beginTransaction();
+    $second->select('select id from clients where id = ? for update', [$secondHeld->id]);
+
+    $results = concurrencyRun(
+        [
+            concurrencyCheck($organization, '48213379803', '100417'),
+            concurrencyPay($organization, '48213379803', '100418', '1000.00'),
+        ],
+        whileBlocked: function () use ($second): void {
+            DB::commit();
+            usleep(700_000);
+            $second->commit();
+        },
+    );
+
+    // Repeats a posting held are folded by the scheduler's pass.
+    $this->artisan('kaspi:post-pending')->assertSuccessful();
+
+    $row = KaspiOperation::query()->where('txn_id', '48213379803')->sole();
+    $error = '{"txn_id":"48213379803","result":5,"comment":"Приём оплат недоступен"}';
+
+    expect($row->command->value)->toBe($first)
+        ->and($row->holds_txn_id)->toBeTrue()
+        ->and($row->retries_count)->toBe(1)
+        ->and($row->retry_mismatch)->toBeTrue()
+        ->and(DB::table('kaspi_operation_retries')->count())->toBe(0);
+
+    if ($first === 'check') {
+        expect($results[0]['body'])->toBe($row->response)
+            ->and($results[1]['body'])->toBe($error)
+            ->and(Payment::query()->where('external_payment_id', '48213379803')->exists())->toBeFalse();
+    } else {
+        expect($results[0]['body'])->toBe($error)
+            ->and(json_decode($results[1]['body'], true)['result'])->toBeIn([0, 4])
+            ->and(Payment::query()->where('external_payment_id', '48213379803')->count())->toBe(1);
+    }
+})->with([
+    'check сохранён первым' => ['check'],
+    'pay сохранён первым' => ['pay'],
+]);
+
+// --- Миграция журнала ---------------------------------------------------------------
+
+test('миграция ключа журнала (#50) не меняет сохранённые записи: старая строка с расхождением в повторе остаётся как есть', function (): void {
+    ['organization' => $organization, 'client' => $client] = concurrencyFixture();
+    $other = Organization::factory()->create();
+
+    $migration = require database_path('migrations/2026_12_10_105655_key_kaspi_checks_by_number_and_account.php');
+    $migration->down();
+
+    expect(Schema::hasColumn('kaspi_operations', 'holds_txn_id'))->toBeFalse();
+
+    // The journal as it was kept before: one row per number of an organization.
+    $saved = fn (array $attributes): array => [
+        'organization_id' => $organization->id,
+        'command' => 'check',
+        'client_id' => null,
+        'sum' => null,
+        'txn_date' => null,
+        'debt' => null,
+        'received_at' => '2026-11-24 10:15:20',
+        'state' => 'not_found',
+        'state_reason' => null,
+        'last_result' => 1,
+        'response' => '{"txn_id":"0","result":1,"comment":"Абонент не найден"}',
+        'payment_id' => null,
+        'posted_at' => null,
+        'posting_attempted_at' => null,
+        'retries_count' => 0,
+        'last_retry_at' => null,
+        'retry_mismatch' => false,
+        'created_at' => '2026-11-24 10:15:20',
+        'updated_at' => '2026-11-24 10:15:20',
+        ...$attributes,
+    ];
+
+    DB::table('kaspi_operations')->insert([
+        $saved([
+            'txn_id' => '48213377188',
+            'client_id' => $client->id,
+            'account' => '100417',
+            'debt' => '4250.00',
+            'state' => 'found',
+            'last_result' => 0,
+            'response' => '{"txn_id":"48213377188","result":0}',
+            'retries_count' => 3,
+            'last_retry_at' => '2026-11-24 10:15:26',
+            'retry_mismatch' => true,
+        ]),
+        $saved(['txn_id' => '48213301922', 'account' => '999990']),
+        $saved([
+            'command' => 'pay',
+            'txn_id' => '48213377190',
+            'client_id' => $client->id,
+            'account' => '100417',
+            'sum' => '4250.00',
+            'txn_date' => '2026-11-24 10:15:21',
+            'state' => 'pending',
+            'state_reason' => 'Идёт закрытие расчётного месяца',
+            'last_result' => 4,
+            'response' => null,
+        ]),
+        $saved(['organization_id' => $other->id, 'txn_id' => '48213377188', 'account' => '100555']),
+    ]);
+
+    $rows = fn (): array => DB::table('kaspi_operations')->orderBy('id')->get()->map(fn (object $row): array => (array) $row)->all();
+    $before = $rows();
+
+    $migration->up();
+
+    $after = $rows();
+
+    expect($after)->toHaveCount(4)
+        ->and(array_map(fn (array $row): array => Arr::except($row, 'holds_txn_id'), $after))->toBe($before)
+        ->and(array_map(fn (array $row): int => (int) $row['holds_txn_id'], $after))->toBe([1, 1, 1, 1])
+        ->and(KaspiOperation::query()->where('txn_id', '48213377188')->where('organization_id', $organization->id)->sole()->retry_mismatch)->toBeTrue();
 });

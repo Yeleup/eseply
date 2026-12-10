@@ -26,7 +26,9 @@ class KaspiOperationsTable
     public static function configure(Table $table): Table
     {
         return $table
-            ->modifyQueryUsing(fn (Builder $query): Builder => $query->with(['client:id,name']))
+            ->modifyQueryUsing(fn (Builder $query): Builder => $query
+                ->with(['client:id,name'])
+                ->withNumberHasOtherAccount())
             ->defaultSort('received_at', 'desc')
             ->searchPlaceholder('Лицевой счёт или номер Kaspi')
             ->columns([
@@ -93,7 +95,8 @@ class KaspiOperationsTable
 
     /**
      * «ответ: 0 · долг 4 250,00 ₸», «ответ: 4 · идёт закрытие месяца», with the
-     * mark of a repeat that brought different data.
+     * mark of a `check` whose Kaspi number came with another account too and
+     * the mark of a repeat that brought different data.
      */
     public static function stateDescription(KaspiOperation $record): string
     {
@@ -105,6 +108,10 @@ class KaspiOperationsTable
 
         if (filled($record->state_reason)) {
             $parts[] = mb_strtolower(mb_substr((string) $record->state_reason, 0, 1)).mb_substr((string) $record->state_reason, 1);
+        }
+
+        if ($record->numberHasOtherAccount()) {
+            $parts[] = 'номер Kaspi был и у другого счёта';
         }
 
         if ($record->retry_mismatch) {

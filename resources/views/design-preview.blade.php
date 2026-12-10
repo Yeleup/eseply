@@ -166,7 +166,7 @@
                         <p class="text-sm font-medium text-teal-700 dark:text-teal-300">Учёт / Kaspi онлайн</p>
                         <h2 class="mt-1 text-base font-semibold">Журнал Kaspi</h2>
                         <p class="mt-1 max-w-3xl text-sm text-zinc-500 dark:text-zinc-400">
-                            Одна строка на операцию Kaspi (номер Kaspi): повторы считаются в ней же. Состояние проводки и последний отправленный Kaspi код показаны отдельно. «Ошибок за сутки» — ответы с кодом 5 за последние 24 часа, отклонённые запросы тоже; «последний запрос» учитывает и повторы. Только оператор своей организации.
+                            Одна строка на операцию Kaspi: у оплаты — номер Kaspi, у проверки — номер Kaspi и лицевой счёт; повторы считаются в ней же. Если Kaspi прислал один номер проверки для разных счетов, у каждой такой строки пометка «номер Kaspi был и у другого счёта». Состояние проводки и последний отправленный Kaspi код показаны отдельно. «Ошибок за сутки» — ответы с кодом 5 за последние 24 часа, отклонённые запросы тоже; «последний запрос» учитывает и повторы. Только оператор своей организации.
                         </p>
                     </div>
                     <button class="w-fit rounded-md bg-amber-600 px-3 py-2 text-sm font-medium text-white hover:bg-amber-700 dark:bg-amber-400 dark:text-zinc-950 dark:hover:bg-amber-300">⤓ Выгрузить для сверки</button>
@@ -225,13 +225,33 @@
                                 <td class="px-4 py-3">№ 2016</td>
                             </tr>
                             <tr>
+                                <td class="px-4 py-3">10:15:24</td>
+                                <td class="px-4 py-3"><span class="rounded-full bg-zinc-100 px-2 py-0.5 text-xs font-medium text-zinc-700 dark:bg-zinc-800 dark:text-zinc-200">check</span></td>
+                                <td class="px-4 py-3 font-mono text-xs">48213377188</td>
+                                <td class="px-4 py-3">—<p class="text-xs text-zinc-500 dark:text-zinc-400">л/с 100999</p></td>
+                                <td class="px-4 py-3 text-zinc-400">—</td>
+                                <td class="px-4 py-3 text-zinc-400">—</td>
+                                <td class="px-4 py-3"><span class="rounded-full bg-zinc-100 px-2 py-0.5 text-xs font-medium text-zinc-700 dark:bg-zinc-800 dark:text-zinc-200">Не найден</span><p class="mt-1 text-xs text-zinc-500 dark:text-zinc-400">ответ: 1 · номер Kaspi был и у другого счёта</p></td>
+                                <td class="px-4 py-3 text-zinc-400">—</td>
+                            </tr>
+                            <tr>
+                                <td class="px-4 py-3">10:15:22</td>
+                                <td class="px-4 py-3"><span class="rounded-full bg-zinc-100 px-2 py-0.5 text-xs font-medium text-zinc-700 dark:bg-zinc-800 dark:text-zinc-200">check</span></td>
+                                <td class="px-4 py-3 font-mono text-xs">48213377188</td>
+                                <td class="px-4 py-3">Петров Пётр Павлович<p class="text-xs text-zinc-500 dark:text-zinc-400">л/с 100418</p></td>
+                                <td class="px-4 py-3 text-zinc-400">—</td>
+                                <td class="px-4 py-3 text-zinc-400">—</td>
+                                <td class="px-4 py-3"><span class="rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-medium text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200">Найден</span><p class="mt-1 text-xs text-zinc-500 dark:text-zinc-400">ответ: 0 · долг 1 870,50 ₸ · номер Kaspi был и у другого счёта</p></td>
+                                <td class="px-4 py-3 text-zinc-400">—</td>
+                            </tr>
+                            <tr>
                                 <td class="px-4 py-3">10:15:20</td>
                                 <td class="px-4 py-3"><span class="rounded-full bg-zinc-100 px-2 py-0.5 text-xs font-medium text-zinc-700 dark:bg-zinc-800 dark:text-zinc-200">check</span></td>
                                 <td class="px-4 py-3 font-mono text-xs">48213377188</td>
                                 <td class="px-4 py-3">Иванов Илья Игоревич<p class="text-xs text-zinc-500 dark:text-zinc-400">л/с 100417</p></td>
                                 <td class="px-4 py-3 text-zinc-400">—</td>
                                 <td class="px-4 py-3 text-zinc-400">—</td>
-                                <td class="px-4 py-3"><span class="rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-medium text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200">Найден</span><p class="mt-1 text-xs text-zinc-500 dark:text-zinc-400">ответ: 0 · долг 4 250,00 ₸</p></td>
+                                <td class="px-4 py-3"><span class="rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-medium text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200">Найден</span><p class="mt-1 text-xs text-zinc-500 dark:text-zinc-400">ответ: 0 · долг 4 250,00 ₸ · номер Kaspi был и у другого счёта</p></td>
                                 <td class="px-4 py-3 text-zinc-400">—</td>
                             </tr>
                             <tr class="bg-amber-50/60 dark:bg-amber-950/10">
